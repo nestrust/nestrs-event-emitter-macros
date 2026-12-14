@@ -17,8 +17,13 @@ pub fn EventSubscriber(_args: TokenStream, input: TokenStream) -> TokenStream {
         "event_listener_metadata",
         quote!(::event_emitter::OnEventMetadata),
         |attr, _method_name| {
-            let event = first_string(attr)?;
-            Some(quote!(::event_emitter::OnEvent(#event, None)))
+            let args = attr_args(attr);
+            let event = args.first().and_then(lit_string)?;
+            let options = match args.get(1) {
+                Some(options) => quote!(Some(#options)),
+                None => quote!(None),
+            };
+            Some(quote!(::event_emitter::OnEvent(#event, #options)))
         },
     )
 }
@@ -44,11 +49,14 @@ where
     };
     let generated_fn = syn::Ident::new(fn_name, proc_macro2::Span::call_site());
     let mut entries = Vec::new();
+    let mut bindings = Vec::new();
+    let mut scoped_bindings = Vec::new();
     for impl_item in item.items.iter_mut() {
         let ImplItem::Fn(method) = impl_item else {
             continue;
         };
         let method_name = method.sig.ident.to_string();
+        let method_ident = &method.sig.ident;
         let mut retained = Vec::new();
         for attr in method.attrs.drain(..) {
             if attr_name(&attr)
@@ -57,6 +65,74 @@ where
             {
                 if let Some(expr) = build_expr(&attr, &method_name) {
                     entries.push(quote!((#method_name, #expr)));
+                    let has_receiver = method.sig.receiver().is_some();
+                    let parameter_count = method.sig.inputs.len() - usize::from(has_receiver);
+                    if parameter_count <= 1
+                        && method
+                            .sig
+                            .receiver()
+                            .is_none_or(|r| r.reference.is_some() && r.mutability.is_none())
+                    {
+                        let asynchronous = method.sig.asyncness.is_some();
+                        let payload = if asynchronous {
+                            quote!(&payload)
+                        } else {
+                            quote!(payload)
+                        };
+                        let args = (parameter_count == 1).then_some(payload);
+                        let call = if has_receiver {
+                            quote!(owner.#method_ident(#args))
+                        } else {
+                            quote!(#owner_ty::#method_ident(#args))
+                        };
+                        let scoped_args = (parameter_count == 1).then(|| quote!(&payload));
+                        let scoped_call = if has_receiver {
+                            quote!(owner.#method_ident(#scoped_args))
+                        } else {
+                            quote!(#owner_ty::#method_ident(#scoped_args))
+                        };
+                        let await_scoped = asynchronous.then(|| quote!(.await));
+                        scoped_bindings.push(quote! {
+                            loader.add_listener(::event_emitter::EventListener::new_contextual(#expr, {
+                                let scoped = scoped.clone();
+                                move |payload, context| {
+                                    let scoped = scoped.clone();
+                                    async move {
+                                        use ::event_emitter::EventSubscriberError;
+                                        let (instance, _context) = scoped.resolve(&payload, context).await?;
+                                        let owner = instance.downcast::<#owner_ty>()
+                                            .map_err(|_| EventSubscriberError::Listener("invalid scoped event subscriber".into()))?;
+                                        let _ = (&owner, &payload);
+                                        ::event_emitter::event_subscribers_loader::ListenerResult::into_listener_result(#scoped_call #await_scoped)
+                                    }
+                                }
+                            }));
+                        });
+                        if asynchronous {
+                            bindings.push(quote! {
+                                loader.add_listener(::event_emitter::EventListener::new_async(#expr, {
+                                    let owner = owner.clone();
+                                    move |payload| {
+                                        let owner = owner.clone();
+                                        async move {
+                                            let _ = (&owner, &payload);
+                                            ::event_emitter::event_subscribers_loader::ListenerResult::into_listener_result(#call.await)
+                                        }
+                                    }
+                                }));
+                            });
+                        } else {
+                            bindings.push(quote! {
+                            loader.add_listener(::event_emitter::EventListener::new(#expr, {
+                                let owner = owner.clone();
+                                move |payload| {
+                                    let _ = (&owner, payload);
+                                    ::event_emitter::event_subscribers_loader::ListenerResult::into_listener_result(#call)
+                                }
+                            }));
+                            });
+                        }
+                    }
                 }
             } else {
                 retained.push(attr);
@@ -65,8 +141,24 @@ where
         method.attrs = retained;
     }
 
+    let registration = (!bindings.is_empty() && item.generics.params.is_empty()).then(|| {
+        quote! {
+            ::event_emitter::inventory::submit! {
+                ::event_emitter::event_subscribers_loader::SubscriberRegistration {
+                    owner: || ::std::any::TypeId::of::<#owner_ty>(),
+                    bind: |instance, loader| {
+                        if let Ok(owner) = instance.downcast::<#owner_ty>() {
+                            #(#bindings)*
+                        }
+                    },
+                    bind_scoped: |scoped, loader| { #(#scoped_bindings)* },
+                }
+            }
+        }
+    });
     quote! {
         #item
+        #registration
 
         impl #owner_ty {
             pub fn #generated_fn() -> Vec<(&'static str, #metadata_ty)> {
@@ -82,10 +174,6 @@ fn attr_name(attr: &Attribute) -> Option<String> {
         .segments
         .last()
         .map(|segment| segment.ident.to_string())
-}
-
-fn first_string(attr: &Attribute) -> Option<String> {
-    attr_args(attr).first().and_then(lit_string)
 }
 
 fn attr_args(attr: &Attribute) -> Vec<Expr> {
