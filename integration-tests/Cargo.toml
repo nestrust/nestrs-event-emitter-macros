@@ -1,0 +1,19 @@
+[package]
+name = "native-event-macro-integration"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+event-emitter = { package = "nestrs-event-emitter", version = "=0.1.5" }
+nest-core = { package = "nestrs-nest", version = "=0.2.3" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt"] }
+
+[patch.crates-io]
+nestrs-event-emitter-macros = { path = ".." }
+
+[[test]]
+name = "typed_listeners"
+path = "typed_listeners.rs"
